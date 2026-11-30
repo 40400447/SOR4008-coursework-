@@ -10,4 +10,4 @@ Contents
 6. Further Gibbs sampling package implementation results
 7. Marginal posterior distributions of the model parameters obtained using MLE-centred Importance Sampling. Red vertical lines indicate the true parameter values.
 8. Marginal posterior distributions of the model parameters obtained using the manual Metropolis-Hastings sampler. Red vertical lines indicate the true parameter values.
-Marginal posterior distributions of the model parameters obtained using the manual Gibbs sampler. Red vertical lines indicate the true parameter values.
+9. Marginal posterior distributions of the model parameters obtained using the manual Gibbs sampler. Red vertical lines indicate the true parameter values.
