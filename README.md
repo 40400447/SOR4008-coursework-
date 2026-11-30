@@ -1,5 +1,5 @@
 # SOR4008-coursework-
-Additional materials
+Supplementary code, derivations, simulation results and diagnostic plots for 'A Simulation Study Comparing Bayesian Computational Methods for Linear Regression'
 
 Contents
 1. Full R code for 'A Simulation Study Comparing Bayesian Computational Methods for Linear Regression'
