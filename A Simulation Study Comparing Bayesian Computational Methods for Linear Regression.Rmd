@@ -1,0 +1,2288 @@
+---
+title: 'A Simulation Study Comparing Bayesian Computational Methods for Linear Regression'
+output: html_document
+date: "2026-11-13"
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE)
+```
+
+## R Markdown
+
+This is an R Markdown document. Markdown is a simple formatting syntax for authoring HTML, PDF, and MS Word documents. For more details on using R Markdown see <http://rmarkdown.rstudio.com>.
+
+When you click the **Knit** button a document will be generated that includes both content as well as the output of any embedded R code chunks within the document. You can embed an R code chunk like this:
+
+```{r}
+#setting up model and prior distributions
+K<-80000
+nsamples<-5000
+
+n<-100
+
+set.seed(2026)
+
+truealpha<- 1.5
+truebeta1<- 2.0
+truebeta2<- -1.0
+truetau<- 1.0
+
+alphamean<-0
+alphavar<-100
+beta1mean<-0
+beta1var<-100
+beta2mean<-0
+beta2var<-100
+taushape<-0.5
+tauscale<-0.5
+```
+
+Loading packages
+```{r}
+library(mvtnorm)
+library(coda)
+library(metropolis)
+library(MCMCpack)
+```
+
+
+```{r}
+#simulate data
+x1<-runif(n,min=0,max=5)
+x2<-runif(n,min=-2,max=2)
+
+epsilon<-rnorm(n,mean=0,sd=sqrt(1/truetau))
+
+y<-truealpha+truebeta1*x1+truebeta2*x2+epsilon
+
+data<-data.frame(y=y,x1=x1,x2=x2)
+
+head(data)
+
+plot(data$x1, data$y,
+     xlab = "x1", ylab = "y",
+     main = "Simulated response against x1",
+     pch = 19)
+
+plot(data$x2, data$y,
+     xlab = "x2", ylab = "y",
+     main = "Simulated response against x2",
+     pch = 19)
+```
+Reusable data function
+```{r}
+simulate_data<-function(n,seed){
+  set.seed(seed)
+  
+  x1<-runif(n,min=0,max=5)
+  x2<-runif(n,min=-2,max=2)
+
+  epsilon<-rnorm(n,mean=0,sd=sqrt(1/truetau))
+
+  y<-truealpha+truebeta1*x1+truebeta2*x2+epsilon
+  
+  data<-data.frame(y=y,x1=x1,x2=x2)
+  
+  return(data)
+}
+```
+
+```{r}
+#frequentist benchmark using OLS (ordinary least squares)
+frequentist_fit<-lm(y~x1+x2,data=data)
+
+frequentist_beta<-coef(frequentist_fit)
+
+frequentist_tau<-1/mean(residuals(frequentist_fit)^2)
+
+frequentist_estimates<-c(
+  alpha=frequentist_beta[1],
+  beta1=frequentist_beta[2],
+  beta2=frequentist_beta[3],
+  tau=frequentist_tau
+  
+)
+
+true_values<-c(
+  alpha=truealpha,
+  beta1=truebeta1,
+  beta2=truebeta2,
+  tau=truetau
+)
+
+frequentist_comparison<-data.frame(
+  Parameter=names(true_values),
+  True_value=as.numeric(true_values),
+  Estimate=as.numeric(frequentist_estimates),
+  Absolute_error=abs(
+    frequentist_estimates-true_values
+  )
+)
+
+print(frequentist_comparison)
+
+summary(frequentist_fit)
+```
+
+
+importance sampling 1: prior proposal
+```{r}
+
+set.seed(2026)
+
+#generate samples from prior distributions
+prior_samples<-data.frame(
+  alpha=rnorm(K,mean=alphamean,sd=sqrt(alphavar)),
+  beta1 = rnorm(K, mean = beta1mean, sd = sqrt(beta1var)),
+  beta2 = rnorm(K, mean = beta2mean, sd = sqrt(beta2var)),
+  tau = rgamma(K, shape = taushape, rate = tauscale)
+)
+  
+#calculate log likelihood for each sample
+  log_likelihood_prior<-numeric(K)
+  
+  for (i in 1:K){
+    fitted_y<-prior_samples$alpha[i]+
+      prior_samples$beta1[i]*data$x1+
+      prior_samples$beta2[i]*data$x2
+    
+    log_likelihood_prior[i]<-sum(
+      dnorm(data$y,mean=fitted_y,
+            sd=sqrt(1/prior_samples$tau[i]),
+            log=TRUE)
+    )
+  }
+  
+  #calculate and normalise importance weights
+  weights_prior<-exp(
+    log_likelihood_prior-max(log_likelihood_prior)
+  )
+  weights_prior<-weights_prior/sum(weights_prior)
+  
+  #calculate effective sample size
+  ESS_prior<-1/sum(weights_prior^2)
+  cat('Prior proposal ESS:',ESS_prior,'\n')
+  cat('ESS percentage:',100*ESS_prior/K,'%\n')
+  cat('Maximum weight:',max(weights_prior),'\n')
+  
+  #calculate posterior means
+  posterior_mean_prior <- c(
+  alpha = sum(weights_prior*prior_samples$alpha),
+  beta1 = sum(weights_prior*prior_samples$beta1),
+  beta2 = sum(weights_prior*prior_samples$beta2),
+  tau = sum(weights_prior*prior_samples$tau)
+)
+
+  print(posterior_mean_prior)
+  
+  #posterior standard deviations
+  posterior_sd_prior<-sapply(prior_samples,function(x){
+    sqrt(sum(weights_prior*(x-sum(weights_prior*x))^2))
+  })
+  
+  print(posterior_sd_prior)
+  
+  #resample to obtain equally weighted posterior samples
+  selected_rows<-sample(
+    x=seq_len(K),
+    size=nsamples,
+    replace=TRUE,
+    prob=weights_prior
+  )
+
+  posterior_samples_prior<-prior_samples[selected_rows,]
+  
+  
+  
+  #95% credible intervals
+  credible_intervals_prior<-t(
+    apply(
+      posterior_samples_prior,
+      2,
+      quantile,
+      probs=c(0.025,0.975)
+    )
+  )
+  
+  print(credible_intervals_prior)
+```
+
+```{r}
+##plotting the frequency of alpha, beta and tau using hist()
+par(mfrow = c(2,2))
+
+hist(posterior_samples_prior$alpha, nclass = 30, main = "Posterior of alpha", xlab = "alpha (true = red line)")
+abline(v = mean(posterior_samples_prior$alpha), lwd = 2); abline(v = truealpha, col = "red", lwd = 2)
+
+hist(posterior_samples_prior$beta1, nclass = 30, main = "Posterior of beta1", xlab = "beta1 (true = red line)")
+abline(v = mean(posterior_samples_prior$beta1), lwd = 2); abline(v = truebeta1, col = "red", lwd = 2)
+
+hist(posterior_samples_prior$beta2, nclass = 30, main = "Posterior of beta2", xlab = "beta2 (true = red line)")
+abline(v = mean(posterior_samples_prior$beta2), lwd = 2); abline(v = truebeta2, col = "red", lwd = 2)
+
+hist(posterior_samples_prior$tau, nclass = 30, main = "Posterior of tau", xlab = "tau (true = red line)")
+abline(v = mean(posterior_samples_prior$tau), lwd = 2); abline(v = truetau, col = "red", lwd = 2)
+par(mfrow = c(1,1))
+
+```
+
+
+importance sampling 2:MLE-based proposal distribution
+```{r}
+#Maximum likelihood estimation
+fit<-lm(y~x1+x2,data=data)
+
+beta_hat<-coef(fit)
+print(beta_hat)
+
+sigma2_hat<-mean(residuals(fit)^2)
+tau_hat<-1/sigma2_hat
+print(tau_hat)
+
+cov_hat<-vcov(fit)
+```
+
+
+```{r}
+#Generate proposal samples
+set.seed(2027)
+
+# Proposal distribution for regression coefficients
+proposal_cov <- 2* cov_hat
+
+beta_proposal <- rmvnorm(
+  K,
+  mean = beta_hat,
+  sigma = proposal_cov
+)
+
+# Proposal distribution for precision
+proposal_shape <- 20
+proposal_rate <- proposal_shape / tau_hat
+
+tau_proposal <- rgamma(
+  K,
+  shape = proposal_shape,
+  rate = proposal_rate
+)
+
+proposal_samples<-data.frame(
+  alpha=beta_proposal[,1],
+  beta1=beta_proposal[,2],
+  beta2=beta_proposal[,3],
+  tau=tau_proposal
+)
+```
+
+
+```{r}
+#importance sampling 2: MLE proposal
+log_weights_mle <- numeric(K)
+
+for (i in 1:K) {
+
+  alpha <- proposal_samples$alpha[i]
+  beta1 <- proposal_samples$beta1[i]
+  beta2 <- proposal_samples$beta2[i]
+  tau <- proposal_samples$tau[i]
+
+  # Log likelihood
+  mu <- alpha + beta1 * data$x1 + beta2 * data$x2
+
+  log_likelihood <- sum(
+    dnorm(data$y, mean = mu,
+          sd = sqrt(1/tau), log = TRUE)
+  )
+
+  # Log prior
+  log_prior <- 
+    dnorm(alpha, alphamean, sqrt(alphavar), log = TRUE) +
+    dnorm(beta1, beta1mean, sqrt(beta1var), log = TRUE) +
+    dnorm(beta2, beta2mean, sqrt(beta2var), log = TRUE) +
+    dgamma(tau, shape = taushape, rate = tauscale, log = TRUE)
+
+  # Log proposal density
+  log_proposal <-
+    dmvnorm(beta_proposal[i, ],
+            mean = beta_hat,
+            sigma = proposal_cov,
+            log = TRUE) +
+    dgamma(tau, shape = proposal_shape,
+           rate = proposal_rate, log = TRUE)
+
+  # Importance weight
+  log_weights_mle[i] <- log_likelihood +
+    log_prior - log_proposal
+}
+
+# Stabilise and normalise weights
+weights_mle <- exp(log_weights_mle - max(log_weights_mle))
+weights_mle <- weights_mle / sum(weights_mle)
+
+# Effective sample size
+ESS_mle <- 1 / sum(weights_mle^2)
+cat('MLE proposal ESS:',ESS_mle,'\n')
+cat('ESS percentage:',100*ESS_mle/K,'%\n')
+cat('Maximum weight:',max(weights_mle),'\n')
+
+
+#calculate posterior means
+posterior_mean_mle<-sapply(proposal_samples,function(x){
+  sum(weights_mle*x)
+})
+
+#posterior standard deviations
+posterior_sd_mle<-sapply(proposal_samples,function(x){
+  sqrt(sum(weights_mle*(x-sum(weights_mle*x))^2))
+})
+
+# Function for weighted quantiles
+weighted_quantile <- function(x, weights, probs) {
+
+  ordering <- order(x)
+  x_ordered <- x[ordering]
+  weights_ordered <- weights[ordering]
+
+  cumulative_weights <- cumsum(weights_ordered)
+
+  sapply(probs, function(p) {
+    x_ordered[which(cumulative_weights >= p)[1]]
+  })
+}
+
+# 95% credible intervals
+credible_intervals_mle <- t(sapply(proposal_samples, function(x) {
+  weighted_quantile(x, weights_mle, c(0.025, 0.975))
+}))
+
+colnames(credible_intervals_mle) <- c("2.5%", "97.5%")
+
+print(posterior_mean_mle)
+print(posterior_sd_mle)
+print(credible_intervals_mle)
+
+selected_rows_mle <- sample(
+  seq_len(K),
+  size = nsamples,
+  replace = TRUE,
+  prob = weights_mle
+)
+
+posterior_samples_mle <- proposal_samples[selected_rows_mle, ]
+```
+```{r}
+pdf("IS_diagnostics.pdf", width = 50, height = 10)
+
+par(mfrow = c(1,4),
+    cex.main = 2.2,
+    cex.lab = 2,
+    cex.axis = 1.7,
+    mar = c(6, 4, 4, 1),
+    mgp = c(3, 1, 0))
+
+# Alpha
+hist(posterior_samples_mle$alpha, nclass = 30,
+     main = expression("Posterior of " * alpha),
+     xlab = expression(alpha),
+     cex.main = 2.2, cex.lab = 2, cex.axis = 1.7)
+abline(v = mean(posterior_samples_mle$alpha), lwd = 3)
+abline(v = truealpha, col = "red", lwd = 3)
+
+# Beta 1
+hist(posterior_samples_mle$beta1, nclass = 30,
+     main = expression("Posterior of " * beta[1]),
+     xlab = expression(beta[1]),
+     cex.main = 2.2, cex.lab = 2, cex.axis = 1.7)
+abline(v = mean(posterior_samples_mle$beta1), lwd = 3)
+abline(v = truebeta1, col = "red", lwd = 3)
+
+# Beta 2
+hist(posterior_samples_mle$beta2, nclass = 30,
+     main = expression("Posterior of " * beta[2]),
+     xlab = expression(beta[2]),
+     cex.main = 2.2, cex.lab = 2, cex.axis = 1.7)
+abline(v = mean(posterior_samples_mle$beta2), lwd = 3)
+abline(v = truebeta2, col = "red", lwd = 3)
+
+# Tau
+hist(posterior_samples_mle$tau, nclass = 30,
+     main = expression("Posterior of " * tau),
+     xlab = expression(tau),
+     cex.main = 2.2, cex.lab = 2, cex.axis = 1.7)
+abline(v = mean(posterior_samples_mle$tau), lwd = 3)
+abline(v = truetau, col = "red", lwd = 3)
+
+dev.off()
+par(mfrow = c(1,1))
+```
+
+
+
+importance sampling-package
+```{r}
+library(LearnBayes)
+
+# Importance sampling using LearnBayes package
+
+log_posterior_IS <- function(theta, data) {
+
+  alpha <- theta[1]
+  beta1 <- theta[2]
+  beta2 <- theta[3]
+  tau <- theta[4]
+
+  # Precision must be positive
+  if (tau <= 0) return(-Inf)
+
+  # Log likelihood
+  mu <- alpha + beta1 * data$x1 + beta2 * data$x2
+
+  log_likelihood <- sum(
+    dnorm(data$y, mean = mu,
+          sd = sqrt(1/tau), log = TRUE)
+  )
+
+  # Log prior
+  log_prior <-
+    dnorm(alpha, alphamean, sqrt(alphavar), log = TRUE) +
+    dnorm(beta1, beta1mean, sqrt(beta1var), log = TRUE) +
+    dnorm(beta2, beta2mean, sqrt(beta2var), log = TRUE) +
+    dgamma(tau, shape = taushape,
+           rate = tauscale, log = TRUE)
+
+  log_likelihood + log_prior
+}
+```
+
+```{r}
+# Set up multivariate t proposal
+
+proposal_mean <- c(beta_hat, tau_hat)
+
+proposal_var <- matrix(0, nrow = 4, ncol = 4)
+
+proposal_var[1:3, 1:3] <- 2 * cov_hat
+
+proposal_var[4, 4] <- 2 * tau_hat^2 / (n - 3)
+
+tpar <- list(
+  m = proposal_mean,
+  var = proposal_var,
+  df = 5
+)
+```
+
+
+```{r}
+# Number of package simulations
+K_package <- 80000
+
+# Estimate alpha
+set.seed(2040)
+IS_alpha <- LearnBayes::impsampling(
+  log_posterior_IS, tpar,
+  function(theta) theta[1],
+  K_package, data
+)
+
+# Estimate beta1
+set.seed(2040)
+IS_beta1 <- LearnBayes::impsampling(
+  log_posterior_IS, tpar,
+  function(theta) theta[2],
+  K_package, data
+)
+
+# Estimate beta2
+set.seed(2040)
+IS_beta2 <- LearnBayes::impsampling(
+  log_posterior_IS, tpar,
+  function(theta) theta[3],
+  K_package, data
+)
+
+# Estimate tau
+set.seed(2040)
+IS_tau <- LearnBayes::impsampling(
+  log_posterior_IS, tpar,
+  function(theta) theta[4],
+  K_package, data
+)
+
+# Collect posterior means
+posterior_mean_package <- c(
+  alpha = IS_alpha$est,
+  beta1 = IS_beta1$est,
+  beta2 = IS_beta2$est,
+  tau = IS_tau$est
+)
+
+print(posterior_mean_package)
+```
+
+
+```{r}
+package_SE <- c(
+  alpha = IS_alpha$se,
+  beta1 = IS_beta1$se,
+  beta2 = IS_beta2$se,
+  tau = IS_tau$se
+)
+
+print(package_SE)
+```
+
+
+Comparing importance sampling methods
+```{r}
+#compare importance sampling methods
+
+comparison_all<-data.frame(
+  Parameter=c('alpha','beta1','beta2','tau'),
+  true_value=c(
+    truealpha,
+    truebeta1,
+    truebeta2,
+    truetau
+  ),
+  
+  prior_IS=as.numeric(
+    posterior_mean_prior
+  ),
+  
+ MLE_IS=as.numeric(
+    posterior_mean_mle
+  ),
+
+  LearnBayes=as.numeric(posterior_mean_package)
+)
+
+print(comparison_all)
+
+```
+```{r}
+# Absolute estimation errors
+
+error_all <- data.frame(
+  Parameter = c("alpha", "beta1", "beta2", "tau"),
+
+  Prior_IS = abs(
+    posterior_mean_prior -
+      c(truealpha, truebeta1, truebeta2, truetau)
+  ),
+
+  MLE_IS = abs(
+    posterior_mean_mle -
+      c(truealpha, truebeta1, truebeta2, truetau)
+  ),
+
+  LearnBayes = abs(
+    posterior_mean_package -
+      c(truealpha, truebeta1, truebeta2, truetau)
+  )
+)
+
+print(error_all)
+
+```
+
+
+```{r}
+# Combined baseline importance sampling results
+
+true_values <- c(
+  alpha = truealpha,
+  beta1 = truebeta1,
+  beta2 = truebeta2,
+  tau = truetau
+)
+
+IS_baseline_results <- data.frame(
+  Parameter = names(true_values),
+  True_value = as.numeric(true_values),
+
+  Prior_mean = as.numeric(posterior_mean_prior),
+  MLE_mean = as.numeric(posterior_mean_mle),
+
+  Prior_error = abs(posterior_mean_prior - true_values),
+  MLE_error = abs(posterior_mean_mle - true_values),
+
+  Prior_SD = as.numeric(posterior_sd_prior),
+  MLE_SD = as.numeric(posterior_sd_mle)
+)
+
+print(IS_baseline_results)
+
+# Compare sampling efficiency
+
+IS_ESS_results <- data.frame(
+  Method = c("Prior proposal", "MLE proposal"),
+  ESS = c(ESS_prior, ESS_mle),
+  ESS_percentage = c(
+    100 * ESS_prior / K,
+    100 * ESS_mle / K
+  )
+)
+
+print(IS_ESS_results)
+```
+Looking at different sample sizes and priors
+```{r}
+#prior settings
+prior_settings <- list(
+
+  Original = list(
+    alphamean = 0, alphavar = 100,
+    beta1mean = 0, beta1var = 100,
+    beta2mean = 0, beta2var = 100,
+    taushape = 0.5, tauscale = 0.5
+  ),
+
+  More_informative = list(
+    alphamean = 0, alphavar = 10,
+    beta1mean = 0, beta1var = 10,
+    beta2mean = 0, beta2var = 10,
+    taushape = 2, tauscale = 2
+  ),
+
+  Less_informative = list(
+    alphamean = 0, alphavar = 1000,
+    beta1mean = 0, beta1var = 1000,
+    beta2mean = 0, beta2var = 1000,
+    taushape = 0.1, tauscale = 0.1
+  )
+)
+```
+
+
+Metropolis Hastings
+```{r}
+###Likelihood set up as a function
+
+
+likelihood<-function(param,data){
+  alpha<-param[1]
+  beta1<-param[2]
+  beta2<-param[3]
+  tau<-param[4]
+  
+  if(tau<=0) return (-Inf)
+  
+  mu<-alpha+beta1*data$x1+beta2*data$x2
+  
+  sum(dnorm(
+    data$y,
+    mean=mu,
+    sd=sqrt(1/tau),
+    log=TRUE
+  ))
+}
+```
+
+
+```{r}
+###prior set up
+prior<- function(param,prior_settings){
+  
+  alpha<-param[1]
+  beta1<-param[2]
+  beta2<-param[3]
+  tau<-param[4]
+  
+  if (tau<=0) return(-Inf)
+  
+  dnorm(alpha, prior_settings$alphamean,
+    sqrt(prior_settings$alphavar),log=TRUE)+
+      
+  dnorm(beta1, prior_settings$beta1mean,
+    sqrt(prior_settings$beta1var),log=TRUE)+
+    
+  dnorm(beta2, prior_settings$beta2mean,
+  sqrt(prior_settings$beta2var),log=TRUE)+
+  
+  dgamma(tau, 
+         shape=prior_settings$taushape,
+         rate=prior_settings$tauscale,
+         log=TRUE)
+}
+```
+
+
+```{r}
+####posterior set up
+posterior <- function(param,data,prior_settings){
+  likelihood(param,data)+
+    prior(param,prior_settings)
+}
+```
+
+```{r}
+###proposal set up
+proposalfunction <- function(param,proposal_sd){
+  
+  proposedalpha<-rnorm(1,param[1],proposal_sd[1])
+  proposedbeta1<-rnorm(1,param[2],proposal_sd[2])
+  proposedbeta2<-rnorm(1,param[3],proposal_sd[3])
+  proposedtau<-rnorm(1,param[4],proposal_sd[4])
+  
+  c(proposedalpha,proposedbeta1,proposedbeta2,proposedtau)
+
+}
+```
+
+
+```{r}
+####function call
+
+# Metropolis-Hastings algorithm
+run_metropolis_MCMC <- function(startvalue, iterations, seed,
+                                data,prior_settings,proposal_sd) {
+
+  set.seed(seed)
+
+  chain <- matrix(NA, nrow = iterations + 1, ncol = 4)
+  colnames(chain) <- c("alpha", "beta1", "beta2", "tau")
+
+  chain[1, ] <- startvalue
+  accepted <- 0
+
+  for (i in 1:iterations) {
+
+    proposal <- proposalfunction(chain[i, ],proposal_sd)
+
+    log_acceptance <- posterior(proposal,data,prior_settings) -
+                      posterior(chain[i, ],data,prior_settings)
+
+    if (log(runif(1)) < min(0, log_acceptance)) {
+
+      chain[i + 1, ] <- proposal
+      accepted <- accepted + 1
+
+    } else {
+
+      chain[i + 1, ] <- chain[i, ]
+
+    }
+  }
+
+  acceptance_rate <- accepted / iterations
+
+  return(list(
+    chain = chain,
+    acceptance_rate = acceptance_rate
+  ))
+}
+
+```
+
+
+```{r}
+library(coda)
+#running 2 metropolis hastings chains
+startvalue1 <- c(as.numeric(beta_hat), tau_hat)
+
+startvalue2<-c(as.numeric(beta_hat)+c(0.5,-0.2,0.2),
+               tau_hat*1.5)
+
+mh_result1 <- run_metropolis_MCMC(
+  startvalue = startvalue1,
+  iterations = 100000,
+  seed = 2030,
+  data=data,
+  prior_settings = prior_settings$Original,
+  proposal_sd=c(0.20,0.04,0.10,0.20)
+)
+
+mh_result2 <- run_metropolis_MCMC(
+  startvalue = startvalue2,
+  iterations = 100000,
+  seed = 2031,
+  data=data,
+  prior_settings = prior_settings$Original,
+  proposal_sd=c(0.20,0.04,0.10,0.20)
+)
+
+# Calculate burn-in and acceptance rate
+burnIn <- 20000
+
+mh_samples1 <- mh_result1$chain[(burnIn + 1):nrow(mh_result1$chain), ]
+mh_samples2 <- mh_result2$chain[(burnIn + 1):nrow(mh_result2$chain), ]
+
+mh_samples<-rbind(mh_samples1,mh_samples2)
+
+mh_chains<-coda::mcmc.list(
+  coda::mcmc(mh_samples1),
+  coda::mcmc(mh_samples2)
+)
+
+print(colMeans(mh_samples))
+print(apply(mh_samples,2,sd))
+
+# 95% credible intervals
+print(apply(
+  mh_samples, 2, quantile,
+  probs = c(0.025, 0.975)
+))
+
+# Acceptance rates
+cat("Chain 1 acceptance rate:", mh_result1$acceptance_rate, "\n")
+cat("Chain 2 acceptance rate:", mh_result2$acceptance_rate, "\n")
+
+# Gelman-Rubin diagnostic
+gelman.diag(mh_chains, autoburnin = FALSE)
+
+# Effective sample size
+mh_ESS <- effectiveSize(mh_chains)
+print(mh_ESS)
+
+mh_chains <- coda::mcmc.list(
+  coda::mcmc(mh_samples1),
+  coda::mcmc(mh_samples2)
+)
+
+coda::gelman.diag(mh_chains, autoburnin = FALSE)
+coda::effectiveSize(mh_chains)
+```
+
+```{r}
+
+# Posterior histograms
+pdf('MH_diagnostics.pdf',width=12,height=8)
+
+par(mfrow = c(2, 4))
+
+hist(mh_samples[, 1], breaks = 30,
+     main = "Posterior of alpha", xlab = "alpha")
+abline(v = truealpha, col = "red", lwd = 2)
+
+hist(mh_samples[, 2], breaks = 30,
+     main = "Posterior of beta1", xlab = "beta1")
+abline(v = truebeta1, col = "red", lwd = 2)
+
+hist(mh_samples[, 3], breaks = 30,
+     main = "Posterior of beta2", xlab = "beta2")
+abline(v = truebeta2, col = "red", lwd = 2)
+
+hist(mh_samples[, 4], breaks = 30,
+     main = "Posterior of tau", xlab = "tau")
+abline(v = truetau, col = "red", lwd = 2)
+
+# Trace plots
+plot(mh_samples[, 1], type = "l",
+     main = "Trace plot of alpha", ylab = "alpha")
+abline(h = truealpha, col = "red")
+
+plot(mh_samples[, 2], type = "l",
+     main = "Trace plot of beta1", ylab = "beta1")
+abline(h = truebeta1, col = "red")
+
+plot(mh_samples[, 3], type = "l",
+     main = "Trace plot of beta2", ylab = "beta2")
+abline(h = truebeta2, col = "red")
+
+plot(mh_samples[, 4], type = "l",
+     main = "Trace plot of tau", ylab = "tau")
+abline(h = truetau, col = "red")
+
+dev.off()
+
+par(mfrow = c(1, 1))
+```
+
+Trace plots
+```{r}
+pdf("MH_traceplots.pdf", width = 12, height = 8)
+
+par(
+  mfrow = c(2, 2),
+  mar = c(5.5, 5.5, 4.5, 2),
+  cex.main = 1.8,  # Plot titles
+  cex.lab  = 1.6,  # Axis labels
+  cex.axis = 1.4   # Axis tick labels
+)
+
+plot(mh_samples[,1], type = "l",
+     main = expression("Traceplot of " ~ alpha),
+     xlab = "Iteration after burn-in",
+     ylab = expression(alpha),
+     col = "steelblue", lwd = 0.7)
+abline(h = truealpha, col = "red", lwd = 2, lty = 2)
+
+plot(mh_samples[,2], type = "l",
+     main = expression("Traceplot of " ~ beta[1]),
+     xlab = "Iteration after burn-in",
+     ylab = expression(beta[1]),
+     col = "steelblue", lwd = 0.7)
+abline(h = truebeta1, col = "red", lwd = 2, lty = 2)
+
+plot(mh_samples[,3], type = "l",
+     main = expression("Traceplot of " ~ beta[2]),
+     xlab = "Iteration after burn-in",
+     ylab = expression(beta[2]),
+     col = "steelblue", lwd = 0.7)
+abline(h = truebeta2, col = "red", lwd = 2, lty = 2)
+
+plot(mh_samples[,4], type = "l",
+     main = expression("Traceplot of " ~ tau),
+     xlab = "Iteration after burn-in",
+     ylab = expression(tau),
+     col = "steelblue", lwd = 0.7)
+abline(h = truetau, col = "red", lwd = 2, lty = 2)
+
+dev.off()
+```
+
+```{r}
+# Metropolis-Hastings diagnostics
+
+library(coda)
+
+mh_mcmc <- mcmc.list(
+  mcmc(mh_samples1),
+  mcmc(mh_samples2)
+)
+
+# Effective sample size
+mh_ESS <- effectiveSize(mh_mcmc)
+
+print(mh_ESS)
+
+total_mh_samples<-nrow(mh_samples1)+nrow(mh_samples2)
+
+mh_ESS_percent<-(mh_ESS/total_mh_samples)*100
+
+# Autocorrelation
+autocorr.plot(mh_mcmc)
+
+# Summary statistics
+summary(mh_mcmc)
+
+mh_gelman<-gelman.diag(mh_mcmc,autoburnin=FALSE)
+
+cat("Gelman-Rubin diagnostic:\n")
+print(mh_gelman)
+
+# Acceptance rate for both chains
+cat("Chain 1 acceptance rate:", mh_result1$acceptance_rate, "\n")
+cat("Chain 2 acceptance rate:", mh_result2$acceptance_rate, "\n")
+
+mh_acceptance <- mean(c(
+  mh_result1$acceptance_rate,
+  mh_result2$acceptance_rate
+))
+
+cat("Average acceptance rate:", mh_acceptance, "\n")
+
+#gelman-rubin diagnostic
+gelman_result<-gelman.diag(
+  mh_chains,
+  autoburnin = FALSE,
+  multivariate=FALSE
+)
+
+rhat<-gelman_result$psrf[,'Point est.']
+
+gelman_table<-data.frame(
+  Parameter=names(rhat),
+  R_hat=as.numeric(rhat)
+)
+
+knitr::kable(
+  gelman_table,
+  digits=4
+)
+
+
+```
+
+Using a Bayesian package to do this
+```{r}
+library(metropolis)
+library(coda)
+```
+
+```{r}
+# Obtain starting values from the frequentist model
+package_fit <- lm(y ~ x1 + x2, data = data)
+
+package_beta <- coef(package_fit)
+package_sigma <- summary(package_fit)$sigma
+
+# Chain 1
+set.seed(2041)
+
+res1 <- metropolis_glm(
+  y ~ x1 + x2,
+  data = data,
+  family = gaussian(),
+  iter = 100000,
+  burnin = 20000,
+  adaptive = TRUE,
+  guided = TRUE,
+  block = FALSE,
+  inits = "glm"
+)
+
+# Chain 2: different starting values
+set.seed(2042)
+
+res2 <- metropolis_glm(
+  y ~ x1 + x2,
+  data = data,
+  family = gaussian(),
+  iter = 100000,
+  burnin = 20000,
+  adaptive = TRUE,
+  guided = TRUE,
+  block = FALSE,
+  inits = c(
+    package_beta[1] + 0.5,
+    package_beta[2] - 0.2,
+    package_beta[3] + 0.2,
+    package_sigma * 1.5
+  )
+)
+
+# Convert both chains to MCMC objects
+package_chain1 <- as.mcmc(res1)
+package_chain2 <- as.mcmc(res2)
+
+package_mcmc <- mcmc.list(
+  package_chain1,
+  package_chain2
+)
+
+# Combine retained samples
+package_samples1 <- as.matrix(package_chain1)
+package_samples2 <- as.matrix(package_chain2)
+
+mh_package_samples <- rbind(
+  package_samples1,
+  package_samples2
+)
+
+tau_package<-exp(-2*mh_package_samples[,'logsigma'])
+
+package_tau_results<-c(
+  Mean=mean(tau_package),
+  SD=sd(tau_package),
+  Lower_95=quantile(tau_package,0.025),
+  Upper_95=quantile(tau_package,0.975)
+)
+
+package_beta_results <- data.frame(
+  Parameter = c("alpha", "beta1", "beta2"),
+  Mean = c(
+    mean(mh_package_samples[, "b_0"]),
+    mean(mh_package_samples[, "b_1"]),
+    mean(mh_package_samples[, "b_2"])
+  ),
+  SD = c(
+    sd(mh_package_samples[, "b_0"]),
+    sd(mh_package_samples[, "b_1"]),
+    sd(mh_package_samples[, "b_2"])
+  )
+)
+
+package_beta_results
+
+package_tau_results
+
+# Effective sample size for package Metropolis-Hastings
+package_mh_ess <- effectiveSize(package_mcmc)
+
+# Total number of retained iterations
+package_mh_n <- nrow(mh_package_samples)
+
+# ESS as a percentage of retained iterations
+package_mh_ess_percent <- (package_mh_ess / package_mh_n) * 100
+
+package_mh_ess
+package_mh_ess_percent
+
+pdf('MHpackage_diagnostics.pdf',width=12,height=8)
+
+par(mar = c(3, 3, 2, 1))
+
+plot(res2)
+
+dev.off()
+```
+
+
+Gibbs sampling
+```{r}
+
+#gibbs sampler function
+gibbs_sampler <- function(n_iter, initial_tau, seed,
+                          data, prior_settings) {
+
+  set.seed(seed)
+
+  # Design matrix
+  X <- model.matrix(~ x1 + x2, data = data)
+  p <- ncol(X)
+
+  # Prior for regression coefficients
+  beta_prior_mean <- c(
+    prior_settings$alphamean,
+    prior_settings$beta1mean,
+    prior_settings$beta2mean
+  )
+
+  beta_prior_cov <- diag(c(
+    prior_settings$alphavar,
+    prior_settings$beta1var,
+    prior_settings$beta2var
+  ))
+
+  beta_prior_precision <- solve(beta_prior_cov)
+
+  samples <- matrix(NA, nrow = n_iter, ncol = 4)
+  colnames(samples) <- c("alpha", "beta1", "beta2", "tau")
+
+  beta_current <- beta_prior_mean
+  tau_current <- initial_tau
+
+  XtX <- crossprod(X)
+  Xty <- crossprod(X, data$y)
+
+  for (i in 1:n_iter) {
+
+    # Sample regression coefficients
+    beta_cond_cov <- solve(
+      beta_prior_precision + tau_current*XtX
+    )
+
+    beta_cond_mean <- beta_cond_cov %*% (
+      beta_prior_precision %*% beta_prior_mean +
+        tau_current*Xty
+    )
+
+    beta_current <- as.numeric(
+      beta_cond_mean +
+        t(chol(beta_cond_cov)) %*% rnorm(p)
+    )
+
+    # Sample precision
+    residuals_current <- data$y - X %*% beta_current
+
+    tau_shape <- prior_settings$taushape + nrow(data)/2
+
+    tau_rate <- prior_settings$tauscale +
+      sum(residuals_current^2)/2
+
+    tau_current <- rgamma(
+      1,
+      shape = tau_shape,
+      rate = tau_rate
+    )
+
+    samples[i, ] <- c(beta_current, tau_current)
+  }
+
+  samples
+}
+
+#run 2 chains from different initial precision values
+n_iter<-20000
+burn_in<-5000
+
+chain1<-gibbs_sampler(
+  n_iter=n_iter,
+  initial_tau=0.5,
+  seed=2028,
+  data=data,
+  prior_settings = prior_settings$Original
+)
+
+chain2<-gibbs_sampler(
+  n_iter=n_iter,
+  initial_tau=2,
+  seed=2029,
+  data=data,
+  prior_settings$Original
+)
+
+#remove burn in
+gibbs_samples1<-chain1[(burn_in+1):n_iter,]
+gibbs_samples2<-chain2[(burn_in+1):n_iter,]
+
+#combine 2 chains
+gibbs_samples<-as.data.frame(
+  rbind(gibbs_samples1,gibbs_samples2)
+)
+
+#display posterior means 
+gibbs_posterior_means<-colMeans(gibbs_samples)
+
+print(gibbs_posterior_means)
+
+#posterior standard deviations
+gibbs_posterior_sd<-apply(
+  gibbs_samples,
+  2,
+  sd
+)
+
+print(gibbs_posterior_sd)
+
+#95% credible intervals
+gibbs_credible_intervals<-t(
+  apply(
+    gibbs_samples,
+    2,
+    quantile,
+    probs=c(0.025,0.975)
+  )
+)
+
+print(gibbs_credible_intervals)
+
+#check whether gibbs sampler converged 
+library(coda)
+
+mcmc_chain1<-mcmc(gibbs_samples1)
+mcmc_chain2<-mcmc(gibbs_samples2)
+
+gibbs_chains<-mcmc.list(
+  mcmc_chain1,
+  mcmc_chain2
+)
+
+traceplot(gibbs_chains)
+
+#gelman-rubin diagnostic
+gelman_result<-gelman.diag(
+  gibbs_chains,
+  autoburnin = FALSE,
+  multivariate=FALSE
+)
+
+rhat<-gelman_result$psrf[,'Point est.']
+
+gelman_table<-data.frame(
+  Parameter=names(rhat),
+  R_hat=as.numeric(rhat)
+)
+
+knitr::kable(
+  gelman_table,
+  digits=4
+)
+
+#effective sample size
+gibbs_ESS<-effectiveSize(gibbs_chains)
+print(gibbs_ESS)
+
+gibbs_retained<-nrow(gibbs_samples1)+nrow(gibbs_samples2)
+
+gibbs_ESS_percent<-(gibbs_ESS/gibbs_retained)*100
+
+# Autocorrelation plots
+autocorr.plot(gibbs_chains)
+
+# Summary of both chains
+summary(gibbs_chains)
+
+
+# Save traceplots as a 2x2 grid in PDF
+pdf("Gibbs_Traceplots.pdf", width = 10, height = 8)
+
+par(mfrow = c(2, 2))
+
+for (i in 1:4) {
+  traceplot(
+    gibbs_chains[, i],
+    main = colnames(gibbs_samples)[i]
+  )
+}
+
+dev.off()
+```
+Trace plots
+
+```{r}
+# Gibbs sampling trace plots
+pdf("Gibbs_traceplots.pdf", width = 12, height = 8)
+
+par(
+  mfrow = c(2, 2),
+  mar = c(5.5, 5.5, 4.5, 2),
+  cex.main = 1.8,
+  cex.lab = 1.6,
+  cex.axis = 1.4
+)
+
+parameters <- c(
+  expression(alpha),
+  expression(beta[1]),
+  expression(beta[2]),
+  expression(tau)
+)
+
+true_values <- c(truealpha, truebeta1, truebeta2, truetau)
+
+for (j in 1:4) {
+
+  plot(gibbs_samples1[, j], type = "l",
+       col = "steelblue",
+       lwd = 0.7,
+       ylim = range(gibbs_samples1[, j],
+                    gibbs_samples2[, j]),
+       main = bquote("Trace plot of" ~ .(parameters[[j]])),
+       xlab = "Iteration after burn-in",
+       ylab = parameters[[j]])
+
+  lines(gibbs_samples2[, j], col = "darkorange", lwd = 0.7)
+
+  abline(h = true_values[j], col = "red", lwd = 2, lty = 2)
+
+}
+
+dev.off()
+
+par(mfrow = c(1, 1))
+```
+
+
+
+Gibbs sampling using MCMC pack
+```{r}
+
+library(MCMCpack)
+library(coda)
+
+# Run Gibbs sampling using MCMCpack
+package_gibbs1 <- MCMCregress(
+  y ~ x1 + x2,
+  data = data,
+  seed=2042,
+
+  b0 = c(
+    prior_settings$Original$alphamean,
+    prior_settings$Original$beta1mean,
+    prior_settings$Original$beta2mean
+  ),
+
+  B0 = diag(1/c(
+    prior_settings$Original$alphavar,
+    prior_settings$Original$beta1var,
+    prior_settings$Original$beta2var
+  )),
+
+  c0 = 2*prior_settings$Original$taushape,
+  d0 = 2*prior_settings$Original$tauscale,
+
+  mcmc = 20000,
+  burnin = 5000,
+  thin = 1
+)
+
+package_gibbs2 <- MCMCregress(
+  y ~ x1 + x2,
+  data = data,
+  seed=2043,
+
+  b0 = c(
+    prior_settings$Original$alphamean,
+    prior_settings$Original$beta1mean,
+    prior_settings$Original$beta2mean
+  ),
+
+  B0 = diag(1/c(
+    prior_settings$Original$alphavar,
+    prior_settings$Original$beta1var,
+    prior_settings$Original$beta2var
+  )),
+
+  c0 = 2*prior_settings$Original$taushape,
+  d0 = 2*prior_settings$Original$tauscale,
+
+  mcmc = 20000,
+  burnin = 5000,
+  thin = 1
+)
+
+# Convert output to matrix
+package_chain1 <- as.matrix(package_gibbs1)
+package_chain2<-as.matrix(package_gibbs2)
+
+# Convert variance sigma2 to precision tau
+package_chain1 <- cbind(
+  package_chain1,
+  tau = 1/package_chain1[, "sigma2"]
+)
+
+package_chain2 <- cbind(
+  package_chain2,
+  tau = 1/package_chain2[, "sigma2"]
+)
+
+# Extract parameters
+package_samples1 <- package_chain1[
+  , c("(Intercept)", "x1", "x2", "tau")
+]
+
+package_samples2 <- package_chain2[
+  , c("(Intercept)", "x1", "x2", "tau")
+]
+
+colnames(package_samples1) <- c(
+  "alpha", "beta1", "beta2", "tau"
+)
+
+colnames(package_samples2) <- c(
+  "alpha", "beta1", "beta2", "tau"
+)
+
+package_gibbs_chains<-mcmc.list(
+  mcmc(package_samples1),
+  mcmc(package_samples2)
+)
+
+package_parameters<-rbind(
+  package_samples1,
+  package_samples2
+)
+
+# Posterior means
+package_gibbs_means <- colMeans(package_parameters)
+print(package_gibbs_means)
+
+# Posterior standard deviations
+package_gibbs_sd <- apply(package_parameters, 2, sd)
+print(package_gibbs_sd)
+
+# 95% credible intervals
+package_gibbs_CI <- t(apply(
+  package_parameters,
+  2,
+  quantile,
+  probs = c(0.025, 0.975)
+))
+print(package_gibbs_CI)
+
+# Effective sample sizes
+package_gibbs_ESS <- effectiveSize(
+  mcmc(package_parameters)
+)
+
+package_gibbs_retained<-nrow(package_samples1)+nrow(package_samples2)
+
+package_gibbs_ESS_percent<-(
+  package_gibbs_ESS/package_gibbs_retained
+)*100
+
+gelman.diag(
+  package_gibbs_chains,
+  autoburnin=FALSE
+)
+
+
+# Trace plots
+pdf("Gibbs_package_diagnostics.pdf", width = 12, height = 10)
+
+par(mfrow = c(2, 2), mar = c(4, 4, 2, 1))
+
+plot(mcmc(package_parameters))
+
+dev.off()
+```
+
+
+Investigating the effect of sample size and prior choice
+```{r}
+# Sample sizes for sensitivity experiments
+
+sample_sizes <- c(30, 100, 500)
+
+R<-50
+
+# Number of importance samples
+K_experiments <- 10000
+
+MH_iterations<-7500
+MH_burnin<-2500
+
+Gibbs_iterations<-7500
+Gibbs_burnin<-2500
+
+true_values<-c(
+  alpha=truealpha,
+  beta1=truebeta1,
+  beta2=truebeta2,
+  tau=truetau
+)
+
+sensitivity_results<-data.frame()
+timing_results<-data.frame()
+
+print(names(prior_settings))
+```
+
+```{r}
+#MLE based importance sampling
+
+run_IS_MLE <- function(data, prior_settings, K = 10000,
+                       seed = 1) {
+
+  set.seed(seed)
+
+  # Frequentist estimates
+  fit <- lm(y ~ x1 + x2, data = data)
+
+  beta_hat <- coef(fit)
+  proposal_cov <- 2 * vcov(fit)
+
+  sigma2_hat <- mean(residuals(fit)^2)
+  tau_hat <- 1 / sigma2_hat
+
+  # Generate proposal samples
+  beta_proposal <- mvtnorm::rmvnorm(
+    K,
+    mean = beta_hat,
+    sigma = proposal_cov
+  )
+
+  proposal_shape <- 20
+  proposal_rate <- proposal_shape / tau_hat
+
+  tau_proposal <- rgamma(
+    K,
+    shape = proposal_shape,
+    rate = proposal_rate
+  )
+
+  # Log prior
+  log_prior <- function(alpha, beta1, beta2, tau) {
+
+    if (tau <= 0) return(-Inf)
+
+    dnorm(alpha, prior_settings$alphamean,
+          sqrt(prior_settings$alphavar), log = TRUE) +
+
+      dnorm(beta1, prior_settings$beta1mean,
+            sqrt(prior_settings$beta1var), log = TRUE) +
+
+      dnorm(beta2, prior_settings$beta2mean,
+            sqrt(prior_settings$beta2var), log = TRUE) +
+
+      dgamma(tau, shape = prior_settings$taushape,
+             rate = prior_settings$tauscale, log = TRUE)
+  }
+
+  # Calculate importance weights
+  log_weights <- numeric(K)
+
+  for (i in 1:K) {
+
+    alpha <- beta_proposal[i, 1]
+    beta1 <- beta_proposal[i, 2]
+    beta2 <- beta_proposal[i, 3]
+    tau <- tau_proposal[i]
+
+    mu <- alpha + beta1 * data$x1 + beta2 * data$x2
+
+    log_likelihood <- sum(
+      dnorm(
+        data$y,
+        mean = mu,
+        sd = sqrt(1 / tau),
+        log = TRUE
+      )
+    )
+
+    log_target <- log_likelihood +
+      log_prior(alpha, beta1, beta2, tau)
+
+    log_proposal <- mvtnorm::dmvnorm(
+      beta_proposal[i, ],
+      mean = beta_hat,
+      sigma = proposal_cov,
+      log = TRUE
+    ) +
+      dgamma(
+        tau,
+        shape = proposal_shape,
+        rate = proposal_rate,
+        log = TRUE
+      )
+
+    log_weights[i] <- log_target - log_proposal
+  }
+
+  # Normalise weights
+  weights <- exp(log_weights - max(log_weights))
+  weights <- weights / sum(weights)
+
+  # Posterior means
+  samples <- data.frame(
+    alpha = beta_proposal[, 1],
+    beta1 = beta_proposal[, 2],
+    beta2 = beta_proposal[, 3],
+    tau = tau_proposal
+  )
+
+  posterior_means <- sapply(
+    samples,
+    function(x) sum(weights * x)
+  )
+
+  # Posterior standard deviations
+  posterior_sd <- sapply(
+    samples,
+    function(x) {
+      sqrt(sum(weights * (x - sum(weights * x))^2))
+    }
+  )
+
+  # Effective sample size
+  ESS <- 1 / sum(weights^2)
+
+  return(list(
+    means = posterior_means,
+    sd = posterior_sd,
+    ESS = ESS
+  ))
+}
+```
+
+
+```{r}
+
+# Run sensitivity experiments
+set.seed(2026)
+
+result_list<-list()
+timing_list<-list()
+
+counter <- 1
+
+for (n_i in sample_sizes) {
+
+  for (prior_name in names(prior_settings)) {
+
+    for (rep in 1:R) {
+
+    # Generate one dataset for this setting
+    data_i <- simulate_data(
+      n = n_i,
+      seed = 10000 + n_i*100 + rep
+    )
+
+    current_prior <- prior_settings[[prior_name]]
+
+    #1. Frequentist OLS
+    
+    time_OLS <- system.time({
+
+        fit_i <- lm(y ~ x1 + x2, data = data_i)
+
+        beta_hat_i <- coef(fit_i)
+
+        tau_hat_i <- 1 / mean(residuals(fit_i)^2)
+
+        OLS_means <- c(
+          alpha = beta_hat_i[1],
+          beta1 = beta_hat_i[2],
+          beta2 = beta_hat_i[3],
+          tau = tau_hat_i
+        )
+
+      })['elapsed']
+
+   #2. Importance Sampling
+  
+    time_IS<-system.time({
+    
+      IS_result <- run_IS_MLE(
+        data = data_i,
+        prior_settings = current_prior,
+        K = K_experiments,
+        seed = 20000 + counter
+      )
+      
+    })['elapsed']
+
+    
+    # 3. Metropolis-Hastings
+
+MH_sd <- c(
+  sqrt(2 * diag(vcov(fit_i))),
+  tau_hat_i * sqrt(2 / (n_i - 3))
+)
+
+time_MH <- system.time({
+
+  # Two MH chains with different starting values
+  MH_start1 <- c(as.numeric(beta_hat_i), tau_hat_i)
+
+  MH_start2 <- c(
+    as.numeric(beta_hat_i) + c(0.5, -0.2, 0.2),
+    tau_hat_i * 1.5
+  )
+
+  # First MH chain
+  MH_result1 <- run_metropolis_MCMC(
+    startvalue = MH_start1,
+    iterations = MH_iterations,
+    seed = 30000 + counter,
+    data = data_i,
+    prior_settings = current_prior,
+    proposal_sd = MH_sd
+  )
+
+  # Second MH chain
+  MH_result2 <- run_metropolis_MCMC(
+    startvalue = MH_start2,
+    iterations = MH_iterations,
+    seed = 40000 + counter,
+    data = data_i,
+    prior_settings = current_prior,
+    proposal_sd = MH_sd
+  )
+
+  # Remove burn-in from both chains
+  MH_samples1 <- MH_result1$chain[
+    (MH_burnin + 2):(MH_iterations + 1),
+    ,
+    drop = FALSE
+  ]
+
+  MH_samples2 <- MH_result2$chain[
+    (MH_burnin + 2):(MH_iterations + 1),
+    ,
+    drop = FALSE
+  ]
+
+})["elapsed"]
+
+# Create MCMC list for diagnostics and ESS
+MH_chains <- coda::mcmc.list(
+  coda::mcmc(MH_samples1),
+  coda::mcmc(MH_samples2)
+)
+
+# Combine retained samples for posterior summaries
+MH_samples <- rbind(MH_samples1, MH_samples2)
+
+MH_means <- colMeans(MH_samples)
+
+# Effective sample size across both chains
+MH_ESS <- coda::effectiveSize(MH_chains)
+
+# Average acceptance rate across both chains
+MH_acceptance <- mean(c(
+  MH_result1$acceptance_rate,
+  MH_result2$acceptance_rate
+))
+    
+    #4. Gibbs sampling
+
+    time_Gibbs <- system.time({
+
+        Gibbs_chain1 <- gibbs_sampler(
+          n_iter = Gibbs_iterations,
+          initial_tau = 0.5,
+          seed = 40000 + counter,
+          data = data_i,
+          prior_settings = current_prior
+        )
+
+        Gibbs_chain2 <- gibbs_sampler(
+          n_iter = Gibbs_iterations,
+          initial_tau = 2,
+          seed = 50000 + counter,
+          data = data_i,
+          prior_settings = current_prior
+        )
+
+        Gibbs_samples1 <- Gibbs_chain1[
+          (Gibbs_burnin + 1):Gibbs_iterations,
+          ,
+          drop = FALSE
+        ]
+
+        Gibbs_samples2 <- Gibbs_chain2[
+          (Gibbs_burnin + 1):Gibbs_iterations,
+          ,
+          drop = FALSE
+        ]
+
+      })["elapsed"]
+
+      Gibbs_chains <- coda::mcmc.list(
+        coda::mcmc(Gibbs_samples1),
+        coda::mcmc(Gibbs_samples2)
+      )
+
+      Gibbs_samples <- rbind(
+        Gibbs_samples1,
+        Gibbs_samples2
+      )
+
+      Gibbs_means <- colMeans(Gibbs_samples)
+
+      Gibbs_ESS <- coda::effectiveSize(Gibbs_chains)
+      
+
+# store posterior means
+      
+      method_means <- list(
+        OLS = OLS_means,
+        IS = IS_result$means,
+        MH = MH_means,
+        Gibbs = Gibbs_means
+      )
+
+      method_sd <- list(
+        OLS = rep(NA, 4),
+        IS = IS_result$sd,
+        MH = apply(MH_samples, 2, sd),
+        Gibbs = apply(Gibbs_samples, 2, sd)
+      )
+
+      method_ESS <- list(
+        OLS = rep(NA, 4),
+        IS = rep(IS_result$ESS, 4),
+        MH = MH_ESS,
+        Gibbs = Gibbs_ESS
+      )
+
+      method_times <- c(
+        OLS = as.numeric(time_OLS),
+        IS = as.numeric(time_IS),
+        MH = as.numeric(time_MH),
+        Gibbs = as.numeric(time_Gibbs)
+      )
+
+      for (method in names(method_means)) {
+
+        estimates <- method_means[[method]]
+
+        result_list[[length(result_list) + 1]] <-
+          data.frame(
+            Sample_size = n_i,
+            Prior = prior_name,
+            Replicate = rep,
+            Method = method,
+            Parameter = names(true_values),
+            True_value = as.numeric(true_values),
+            Posterior_mean = as.numeric(
+              estimates[names(true_values)]
+            ),
+            Posterior_SD = as.numeric(
+              method_sd[[method]][names(true_values)]
+            ),
+            Absolute_error = abs(
+              as.numeric(estimates[names(true_values)]) -
+                as.numeric(true_values)
+            ),
+            ESS = as.numeric(
+              method_ESS[[method]][names(true_values)]
+            )
+          )
+      }
+
+      
+  #store computational times
+      
+      timing_list[[length(timing_list) + 1]] <-
+        data.frame(
+          Sample_size = n_i,
+          Prior = prior_name,
+          Replicate = rep,
+          Method = names(method_times),
+          Time_seconds = as.numeric(method_times)
+        )
+      
+      # Save MH acceptance rate separately
+      if (counter == 1) {
+        acceptance_results <- data.frame()
+      }
+
+      acceptance_results <- rbind(
+        acceptance_results,
+        data.frame(
+          Sample_size = n_i,
+          Prior = prior_name,
+          Replicate = rep,
+          Acceptance_rate = MH_acceptance
+        )
+      )
+
+      counter <- counter + 1
+
+    }
+
+    cat(
+      "Completed n =", n_i,
+      "| Prior =", prior_name, "\n"
+    )
+  }
+}
+
+```
+
+```{r}
+#Combine results into data frames
+sensitivity_results<-do.call(rbind,result_list)
+timing_results<-do.call(rbind,timing_list)
+```
+
+
+```{r}
+#Summarise sensitivity results
+
+# Calculate estimation error
+sensitivity_results$Error <-
+  sensitivity_results$Posterior_mean -
+  sensitivity_results$True_value
+
+# Grouping variables
+groups <- c(
+  "Sample_size", "Prior", "Method", "Parameter"
+)
+
+# Calculate bias
+Bias_results <- aggregate(
+  Error ~ Sample_size + Prior + Method + Parameter,
+  data = sensitivity_results,
+  FUN = mean,
+  na.rm = TRUE
+)
+
+# Calculate mean absolute error
+Absolute_error_results <- aggregate(
+  Absolute_error ~ Sample_size + Prior + Method + Parameter,
+  data = sensitivity_results,
+  FUN = mean,
+  na.rm = TRUE
+)
+
+# Calculate mean posterior SD
+SD_results <- aggregate(
+  Posterior_SD ~ Sample_size + Prior + Method + Parameter,
+  data = sensitivity_results,
+  FUN = mean,
+  na.rm = TRUE
+)
+
+# Calculate mean ESS
+ESS_results <- aggregate(
+  ESS ~ Sample_size + Prior + Method + Parameter,
+  data = sensitivity_results,
+  FUN = mean,
+  na.rm = TRUE
+)
+
+# Calculate RMSE
+RMSE_results <- aggregate(
+  Error ~ Sample_size + Prior + Method + Parameter,
+  data = sensitivity_results,
+  FUN = function(x) sqrt(mean(x^2, na.rm = TRUE))
+)
+
+names(Bias_results)[5] <- "Bias"
+names(RMSE_results)[5] <- "RMSE"
+
+# Combine all summaries, keeping every method
+sensitivity_summary <- Reduce(
+  function(x, y) merge(
+    x, y,
+    by = groups,
+    all = TRUE
+  ),
+  list(
+    Bias_results,
+    Absolute_error_results,
+    SD_results,
+    ESS_results,
+    RMSE_results
+  )
+)
+
+# Sort and display
+sensitivity_summary <- sensitivity_summary[
+  order(
+    sensitivity_summary$Sample_size,
+    sensitivity_summary$Prior,
+    sensitivity_summary$Parameter,
+    sensitivity_summary$Method
+  ),
+]
+
+print(sensitivity_summary)
+```
+```{r}
+#computational time summary
+
+timing_summary <- aggregate(
+  Time_seconds ~ Sample_size + Prior + Method,
+  data = timing_results,
+  FUN = function(x) c(
+    Mean = mean(x),
+    SD = sd(x)
+  )
+)
+
+# Convert aggregate output into a clean table
+
+timing_summary <- data.frame(
+  Sample_size = timing_summary$Sample_size,
+  Prior = timing_summary$Prior,
+  Method = timing_summary$Method,
+  Mean_time = timing_summary$Time_seconds[, "Mean"],
+  SD_time = timing_summary$Time_seconds[, "SD"]
+)
+
+print(timing_summary)
+```
+
+
+```{r rmse-plot, fig.width=10, fig.height=4,out.width="70%", fig.align="center"}
+
+library(ggplot2)
+
+sensitivity_summary$Prior <- factor(
+  sensitivity_summary$Prior,
+  levels = c("Less_informative", "Original", "More_informative")
+)
+
+sensitivity_summary$Method <- factor(
+  sensitivity_summary$Method,
+  levels = c("IS", "MH", "Gibbs")
+)
+
+sensitivity_summary$Sample_size <- factor(
+  sensitivity_summary$Sample_size,
+  levels = c(30, 100, 500)
+)
+
+rmse_plot <- ggplot(
+  subset(sensitivity_summary, Method %in% c("IS", "MH", "Gibbs")),
+  aes(
+    x = Sample_size,
+    y = RMSE,
+    colour = Prior,
+    group = Prior,
+    shape = Prior
+  )
+) +
+  geom_line(linewidth = 0.6) +
+  geom_point(size = 2) +
+  facet_grid(
+    Parameter ~ Method,
+    scales = "free_y",
+    labeller = labeller(
+      Method = as_labeller(c(
+        IS = "Importance Sampling",
+        MH = "Metropolis-Hastings",
+        Gibbs = "Gibbs Sampling"
+      ))
+    )
+  ) +
+  labs(
+    x = "Sample size",
+    y = "RMSE",
+    colour = "Prior",
+    shape = "Prior"
+  ) +
+  theme_bw(base_size = 10) +
+  theme(
+    plot.title = element_blank(),
+    axis.title = element_text(size = 11),
+    axis.text = element_text(size = 9),
+    strip.text = element_text(size = 10, face = "bold"),
+    legend.position = "bottom",
+    legend.title = element_text(size = 9),
+    legend.text = element_text(size = 9),
+    legend.key.width = unit(0.8, "cm"),
+    panel.spacing = unit(0.35, "lines"),
+    plot.margin = margin(3, 3, 3, 3)
+  )
+
+rmse_plot
+
+ggsave(
+  "RMSE_sensitivityv11.pdf",
+  plot = rmse_plot,
+  width = 10,
+  height = 5.5,
+  units = "in"
+)
+```
+
+
+
+
+```{r time-plot, fig.width=9, fig.height=3}
+
+timing_plot_data <- timing_summary
+
+timing_plot_data$Prior <- factor(
+  as.character(timing_plot_data$Prior),
+  levels = c(
+    "Less_informative",
+    "Original",
+    "More_informative"
+  )
+)
+
+timing_plot_data$Method <- factor(
+  timing_plot_data$Method,
+  levels = c("IS", "MH", "Gibbs")
+)
+
+timing_plot_data$Sample_size <- factor(
+  timing_plot_data$Sample_size,
+  levels = c(30, 100, 500)
+)
+
+timing_plot <- ggplot(
+  subset(timing_plot_data, Method %in% c("IS", "MH", "Gibbs")),
+  aes(
+    x = Sample_size,
+    y = Mean_time,
+    colour = Prior,
+    group = Prior,
+    shape = Prior
+  )
+) +
+  geom_line(linewidth = 0.7) +
+  geom_point(size = 2.2) +
+  facet_wrap(
+    ~ Method,
+    nrow = 1,
+    labeller = labeller(
+      Method = as_labeller(c(
+        IS = "Importance Sampling",
+        MH = "Metropolis-Hastings",
+        Gibbs = "Gibbs Sampling"
+      ))
+    )
+  ) +
+  labs(
+    x = "Sample size",
+    y = "Mean time (seconds)",
+    colour = "Prior",
+    shape = "Prior"
+  ) +
+  theme_bw(base_size = 10) +
+  theme(
+    plot.title = element_blank(),
+    axis.title = element_text(size = 11),
+    axis.text = element_text(size = 9),
+    strip.text = element_text(size = 10, face = "bold"),
+    legend.position = "bottom",
+    legend.title = element_text(size = 9),
+    legend.text = element_text(size = 9),
+    legend.key.width = unit(0.8, "cm"),
+    panel.spacing = unit(0.4, "lines"),
+    plot.margin = margin(3, 3, 3, 3)
+  )
+
+timing_plot
+
+ggsave(
+  "Computational_time_sensitivityv1.pdf",
+  plot = timing_plot,
+  width = 9,
+  height = 3.5,
+  units = "in"
+)
+```
+
+```{r}
+
+# Combined Metropolis-Hastings and Gibbs trace plots
+pdf("Combined_MCMC_traceplots.pdf", width = 22, height = 12)
+
+par(
+  mfrow = c(2, 4),
+  mar = c(5, 4.5, 4, 0.8),
+  mgp = c(3, 0.9, 0),
+  cex.main = 2.8,
+  cex.lab = 2.6,
+  cex.axis = 2.2
+)
+
+parameters <- list(
+  expression(alpha),
+  expression(beta[1]),
+  expression(beta[2]),
+  expression(tau)
+)
+
+true_values <- c(truealpha, truebeta1, truebeta2, truetau)
+
+# Metropolis-Hastings (top row)
+for (j in 1:4) {
+
+  plot(mh_samples[, j],
+       type = "l",
+       col = "steelblue",
+       lwd = 1.5,
+       main = bquote("MH: " ~ .(parameters[[j]])),
+       xlab = "Iteration",
+       ylab = parameters[[j]],
+       cex.main = 2.8,
+       cex.lab = 2.6,
+       cex.axis = 2.2)
+
+  abline(h = true_values[j],
+         col = "red", lwd = 2.5, lty = 2)
+}
+
+# Gibbs sampling (bottom row)
+for (j in 1:4) {
+
+  plot(gibbs_samples1[, j],
+       type = "l",
+       col = "steelblue",
+       lwd = 1.5,
+       ylim = range(gibbs_samples1[, j],
+                    gibbs_samples2[, j]),
+       main = bquote("Gibbs: " ~ .(parameters[[j]])),
+       xlab = "Iteration",
+       ylab = parameters[[j]],
+       cex.main = 2.8,
+       cex.lab = 2.6,
+       cex.axis = 2.2)
+
+  lines(gibbs_samples2[, j],
+        col = "darkorange",
+        lwd = 1.5)
+
+  abline(h = true_values[j],
+         col = "red", lwd = 2.5, lty = 2)
+}
+
+dev.off()
+par(mfrow = c(1, 1))
+
+```
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
